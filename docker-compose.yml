@@ -1,0 +1,101 @@
+name: code-execution-website
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Code Execution Website — four services:
+#
+#   db              Postgres 16 (data persisted in a named volume)
+#   executor-image  Builds the sandbox image cew-executor:latest and exits.
+#                   Other services depend_on it so it always builds first.
+#   backend         FastAPI + docker-py; mounts the docker socket and the
+#                   shared workspace volume so it can spawn fresh, isolated
+#                   sandbox containers per execution.
+#   frontend        Static SPA served by nginx with /api → backend.
+# ─────────────────────────────────────────────────────────────────────────────
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-cew}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-cew}
+      POSTGRES_DB: ${POSTGRES_DB:-cew}
+    volumes:
+      - cew_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-cew} -d ${POSTGRES_DB:-cew}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+
+  # One-shot service whose only job is to build the sandbox image so the
+  # backend can later `docker run` it via the mounted socket.
+  executor-image:
+    build:
+      context: ./docker/executor
+    image: cew-executor:latest
+    command: ["python", "-c", "print('cew-executor image built')"]
+    restart: "no"
+
+  backend:
+    build:
+      context: ./backend
+    image: cew-backend:latest
+    depends_on:
+      db:
+        condition: service_healthy
+      executor-image:
+        condition: service_completed_successfully
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-cew}:${POSTGRES_PASSWORD:-cew}@db:5432/${POSTGRES_DB:-cew}
+      DATABASE_HOST: db
+      DATABASE_PORT: "5432"
+      EXECUTOR_IMAGE: cew-executor:latest
+      EXECUTOR_WORKSPACE_VOLUME: cew_executor_workspace
+      EXECUTOR_WORKSPACE_HOST_DIR: /workspace
+      EXECUTION_TIMEOUT_SECONDS: ${EXECUTION_TIMEOUT_SECONDS:-10}
+      EXECUTION_MEMORY_MB: ${EXECUTION_MEMORY_MB:-256}
+      EXECUTION_CPUS: ${EXECUTION_CPUS:-0.5}
+      EXECUTION_PIDS_LIMIT: ${EXECUTION_PIDS_LIMIT:-64}
+      MAX_CODE_BYTES: ${MAX_CODE_BYTES:-65536}
+      MAX_OUTPUT_BYTES: ${MAX_OUTPUT_BYTES:-102400}
+      RATE_LIMIT_PER_MINUTE: ${RATE_LIMIT_PER_MINUTE:-30}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000,http://localhost:5173}
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      LOG_JSON: ${LOG_JSON:-false}
+    volumes:
+      # Docker socket so the backend can spawn executor containers.
+      # NOTE: this is host-root-equivalent — see README "Security & Threat Model".
+      - /var/run/docker.sock:/var/run/docker.sock
+      # Shared workspace: backend writes the per-job code here; the executor
+      # container also mounts this volume (read-only) at /code.
+      - cew_executor_workspace:/workspace
+    ports:
+      - "${BACKEND_PORT:-8000}:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/health',timeout=2).status==200 else 1)"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ./frontend
+    image: cew-frontend:latest
+    depends_on:
+      backend:
+        condition: service_started
+    ports:
+      - "${FRONTEND_PORT:-3000}:80"
+    restart: unless-stopped
+
+volumes:
+  cew_pg_data:
+    name: cew_pg_data
+  cew_executor_workspace:
+    name: cew_executor_workspace
